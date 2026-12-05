@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import android.media.ExifInterface
@@ -23,7 +24,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.util.Locale
 import java.util.UUID
 
@@ -46,7 +46,8 @@ object AttachmentManager {
     private const val JPEG_RECOMPRESS_THRESHOLD_BYTES = 1_200_000
     private const val MAX_TEXT_RAW_BYTES = 512 * 1024
     private const val MAX_OFFICE_RAW_BYTES = 10 * 1024 * 1024
-    private const val MAX_PDF_RAW_BYTES = 25 * 1024 * 1024
+    private const val MAX_IMAGE_RAW_BYTES = 30L * 1024 * 1024
+    private const val MAX_PDF_RAW_BYTES = 25L * 1024 * 1024
     const val MAX_EXTRACTED_CHARS = 60_000
 
     fun attachmentsDir(context: Context): File =
@@ -114,7 +115,7 @@ object AttachmentManager {
 
             when {
                 isImageFile(displayName, mimeType) ->
-                    importImage(context, uri, displayName, mimeType)
+                    importImage(context, uri, displayName)
 
                 isPdfFile(displayName, mimeType) ->
                     importPdf(context, uri, displayName, queriedSize)
@@ -132,40 +133,28 @@ object AttachmentManager {
         context: Context,
         uri: Uri,
         displayName: String,
-        mimeType: String,
     ): PendingAttachment {
-        val resolver = context.contentResolver
-        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, boundsOpts) }
-            ?: error("无法读取图片文件")
-        require(boundsOpts.outWidth > 0 && boundsOpts.outHeight > 0) { "无法解码图片「$displayName」" }
-
-        val orientation = runCatching {
-            resolver.openInputStream(uri)?.use { stream ->
-                ExifInterface(stream).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL,
-                )
-            } ?: ExifInterface.ORIENTATION_NORMAL
-        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = computeInSampleSize(boundsOpts.outWidth, boundsOpts.outHeight, MAX_IMAGE_LONG_EDGE_PX)
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val decoded = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
-            ?: error("解码图片「$displayName」失败")
-
-        val oriented = applyExifOrientation(decoded, orientation)
-        if (oriented !== decoded) decoded.recycle()
-
-        val scaled = scaleBitmapToMaxEdge(oriented, MAX_IMAGE_LONG_EDGE_PX)
-        if (scaled !== oriented) oriented.recycle()
-
+        val bitmap = decodeImageFromStream(
+            cacheDir = context.cacheDir,
+            maxBytes = MAX_IMAGE_RAW_BYTES,
+            openInput = { context.contentResolver.openInputStream(uri) },
+            readBounds = { file ->
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                bounds.outWidth to bounds.outHeight
+            },
+            decodeSampled = ::decodeSampledImage,
+            decodeFallback = ::decodeImageWithImageDecoder,
+        )
         val jpegBytes = try {
-            encodeJpegCompact(scaled)
+            val scaled = scaleBitmapToMaxEdge(bitmap, MAX_IMAGE_LONG_EDGE_PX)
+            try {
+                encodeJpegCompact(scaled)
+            } finally {
+                if (scaled !== bitmap) scaled.recycle()
+            }
         } finally {
-            scaled.recycle()
+            bitmap.recycle()
         }
 
         val id = "att_${UUID.randomUUID().toString().take(8)}"
@@ -188,6 +177,38 @@ object AttachmentManager {
         )
     }
 
+    private fun decodeSampledImage(file: File, width: Int, height: Int): Bitmap? {
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = computeInSampleSize(width, height, MAX_IMAGE_LONG_EDGE_PX)
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bitmap = BitmapFactory.decodeFile(file.absolutePath, options) ?: return null
+        val orientation = runCatching {
+            ExifInterface(file.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        val oriented = applyExifOrientation(bitmap, orientation)
+        if (oriented !== bitmap) bitmap.recycle()
+        return oriented
+    }
+
+    private fun decodeImageWithImageDecoder(file: File): Bitmap =
+        ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
+            // ImageDecoder applies EXIF orientation and reports the oriented dimensions.
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val size = info.size
+            val longest = maxOf(size.width, size.height)
+            if (longest > MAX_IMAGE_LONG_EDGE_PX) {
+                val scale = MAX_IMAGE_LONG_EDGE_PX.toDouble() / longest
+                decoder.setTargetSize(
+                    (size.width * scale).toInt().coerceAtLeast(1),
+                    (size.height * scale).toInt().coerceAtLeast(1),
+                )
+            }
+        }
+
     private fun importPdf(
         context: Context,
         uri: Uri,
@@ -196,7 +217,9 @@ object AttachmentManager {
     ): PendingAttachment {
         val tempPdf = File(context.cacheDir, "zai_pdf_${UUID.randomUUID().toString().take(8)}.pdf")
         try {
-            val totalBytes = copyUriToFileWithLimit(context, uri, tempPdf, MAX_PDF_RAW_BYTES)
+            val totalBytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                copyAttachmentStreamWithLimit(input, tempPdf, MAX_PDF_RAW_BYTES)
+            } ?: error("无法读取文件内容")
             val id = "att_${UUID.randomUUID().toString().take(8)}"
             val dir = attachmentsDir(context)
             val pagePaths = mutableListOf<String>()
@@ -409,23 +432,6 @@ object AttachmentManager {
             }
         }
         return name to size
-    }
-
-    private fun copyUriToFileWithLimit(context: Context, uri: Uri, dest: File, maxBytes: Int): Long {
-        var total = 0L
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(dest).use { out ->
-                val buf = ByteArray(16 * 1024)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    total += n
-                    require(total <= maxBytes) { "文件过大（超过 ${formatFileSize(maxBytes.toLong())}）" }
-                    out.write(buf, 0, n)
-                }
-            }
-        } ?: error("无法读取文件内容")
-        return total
     }
 
     private fun readUriBytesWithLimit(context: Context, uri: Uri, maxBytes: Int): ByteArray {

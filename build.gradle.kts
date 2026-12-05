@@ -9,7 +9,7 @@ android {
 toolboxPlugin {
   id = "zai"
   name = "Zai 助手"
-  version = "1.0.0"
+  version = "1.0.1"
   entryClass = "com.self.zai.ZaiPlugin"
   minHostApi = 1
   githubRepo = "haaharden/toolbox-plugin-zai"
