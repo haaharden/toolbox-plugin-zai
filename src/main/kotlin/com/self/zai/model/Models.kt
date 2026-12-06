@@ -148,7 +148,6 @@ data class AppSettings(
     val showEdgeGlow: Boolean = true,
     val returnToZaiOnFinish: Boolean = true,
     val confirmSensitiveActions: Boolean = true,
-    val maxStepsPerRun: Int = 40,
     val activeProviderId: String = "",
     val activeModelId: String = "",
     val thinkingLevel: String = "off",

@@ -12,10 +12,8 @@ import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Policy guard executed prior to every phone tool call:
- * 1. Step-budget circuit breaker against infinite loops.
- * 2. Self-interaction guard preventing Zai from tapping inside its own UI.
- * 3. Sensitive-action & password-field confirmation flow with user approval timeout.
+ * Guards phone tool calls against interaction with Zai’s own UI and requests
+ * timed user confirmation for sensitive actions and password fields.
  */
 class SafetyGuard(
     private val confirmationTimeoutMs: Long = 45_000L,
@@ -45,21 +43,12 @@ class SafetyGuard(
         toolName: String,
         args: JSONObject,
         humanLabel: String,
-        stepNumber: Int,
         settings: AppSettings,
         activePackage: String,
         ownPackage: String,
         targetElement: UiElement?,
         currentSnapshot: ScreenSnapshot? = null,
     ): BeforeToolVerdict? {
-        if (stepNumber > settings.maxStepsPerRun) {
-            return BeforeToolVerdict(
-                block = true,
-                terminate = true,
-                reason = "已达到单轮最大操作步数 (${settings.maxStepsPerRun} 步)，已自动停止以防死循环。",
-            )
-        }
-
         if (activePackage == ownPackage && toolName in SELF_GUARDED_TOOLS) {
             return BeforeToolVerdict(
                 block = true,

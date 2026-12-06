@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * Slim, modular phone automation coordinator composing:
  * - [PhoneDeviceChannel]: hardware/OS execution backend (Accessibility / Shizuku / future VirtualDisplay)
  * - [PhoneToolRegistry]: extensible plugin registry of phone tools
- * - [SafetyGuard]: step budget, self-tap protection, and sensitive-action confirmation policy
+ * - [SafetyGuard]: self-tap protection and sensitive-action confirmation policy
  * - [AppDirectory]: cached launchable app resolver
  */
 class PhoneController(
@@ -87,7 +87,7 @@ class PhoneController(
             }
         }
 
-        val step = stepCount.incrementAndGet()
+        stepCount.incrementAndGet()
         val activePackage = channel.currentForegroundPackage()
         if (tool in TARGET_CHECKED_TOOLS) {
             refreshSnapshotIfStale(activePackage)
@@ -99,7 +99,6 @@ class PhoneController(
             toolName = tool,
             args = args,
             humanLabel = humanLabel,
-            stepNumber = step,
             settings = repository.settings.value,
             activePackage = activePackage,
             ownPackage = channel.ownPackageName,
@@ -206,7 +205,6 @@ class PhoneController(
             toolName = toolName,
             args = args,
             humanLabel = humanLabel,
-            stepNumber = stepCount.get().coerceAtLeast(1),
             settings = repository.settings.value,
             activePackage = activePackage,
             ownPackage = channel.ownPackageName,
